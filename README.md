@@ -18,7 +18,7 @@ Live Ollama Cloud usage in Hermes Agent — session & weekly quotas, per-model r
 hermes plugins install Kosello/hermes-ollama-usage-monitor
 ```
 
-The repository now includes a unified-package manifest, Desktop module and API entry point for current Hermes installers. Enable the plugin if prompted, set up the cookie or API fallback (see [Install](#install)), and **fully quit and relaunch Hermes Desktop** to mount the Python backend routes. JavaScript-only updates can use ⌘K → Reload desktop plugins. The split backend/Desktop layout below remains available for manual installs.
+The repository now includes a unified-package manifest, Desktop module and API entry point for current Hermes installers. Enable the plugin if prompted, set up an API key or the optional cookie fallback (see [Install](#install)), and **fully quit and relaunch Hermes Desktop** to mount the Python backend routes. JavaScript-only updates can use ⌘K → Reload desktop plugins. The split backend/Desktop layout below remains available for manual installs.
 
 ## What it shows
 
@@ -26,10 +26,10 @@ The repository now includes a unified-package manifest, Desktop module and API e
 - **Desktop pane** — full details, each section toggleable via ⚙:
   - Session & weekly usage % + reset times
   - **Per-model breakdown** — request counts and Ollama usage-bar share (session + weekly)
-  - **API-equivalent cost** — actual $ cost of tokens consumed on Ollama, priced as if they went through the API. Per-model breakdown with a **cache-aware second line** showing the cost at your real provider cache hit rate
+  - **API-equivalent cost** — recorded-token subtotals by model with explicit missing-call counts.
   - **Plan vs API** — estimated Ollama $/1M versus real API $/1M for each model, plus Ollama/API percentage
   - **Cache break-even** — per model, the cache hit rate at which the API becomes cheaper than the subscription. Shows your **real API cache rate** from other provider keys (DeepSeek, OpenRouter, etc.)
-  - **Lifetime break-even** — aggregated over all saved weeks: per-model break-even and API price comparison with real cache rates
+  - **Saved costs** — weekly snapshots and measured lifetime subtotals; legacy comparisons stay separate.
   - **API usage percentage** — compact Ollama/API ratio per model
   - **Price comparison** — raw $/1M numbers side by side
   - **Weekly history** — last 8 weeks of usage snapshots with trend arrow (↑/↓/→)
@@ -40,7 +40,7 @@ The repository now includes a unified-package manifest, Desktop module and API e
 
 ## Why
 
-The authenticated settings page is the primary source because its per-model bar widths expose each model's share of Ollama usage. `GET /api/usage` is the fallback: it provides aggregate quota percentages and request counts, but not per-model quota weights, exact resets, or plan tier. API-only mode therefore shows API prices but deliberately leaves per-model Ollama $/1M unavailable. Ollama's dashboard forgets everything when the week resets — this plugin keeps a **local history** that survives resets.
+Use the official API for balances, exact resets and grouped requests. A settings cookie is optional for matched usage bars. See [measured mode](#measured-mode-what-the-numbers-mean) below.
 
 ## Install
 
@@ -48,7 +48,7 @@ The authenticated settings page is the primary source because its per-model bar 
 
 ```bash
 mkdir -p ~/.hermes/plugins/ollama-usage-monitor
-cp plugin.yaml ~/.hermes/plugins/ollama-usage-monitor/
+cp plugin.yaml __init__.py ~/.hermes/plugins/ollama-usage-monitor/
 cp -r backend dashboard desktop ~/.hermes/plugins/ollama-usage-monitor/
 hermes plugins enable ollama-usage-monitor
 ```
@@ -62,7 +62,7 @@ cp desktop/plugin.js ~/.hermes/desktop-plugins/ollama-usage-monitor/
 
 Then in the app: **⌘K → Reload desktop plugins**
 
-### 3. Cookie (primary source)
+### 3. Optional cookie (usage bars or fallback)
 
 - **macOS Keychain** (recommended on macOS):
   ```bash
@@ -91,16 +91,9 @@ The API doesn't expose your plan tier (Pro/Free/Max), which affects budget calcu
 
 Precedence is **config file → environment → scraped plan → Pro default**, consistently for both cookie and API data. A manually selected tier overrides the scraped tier before economics are calculated.
 
-### 5. API key (fallback)
+### 5. API key (recommended)
 
-If the cookie is absent or expired, the plugin tries `GET https://ollama.com/api/usage` using `~/.hermes/ollama_api_key.txt` or `OLLAMA_API_KEY`:
-
-```bash
-echo 'YOUR_API_KEY' > ~/.hermes/ollama_api_key.txt
-chmod 600 ~/.hermes/ollama_api_key.txt
-```
-
-The API fallback preserves aggregate usage percentages and request counts. It cannot reproduce per-model Ollama $/1M because it does not expose settings-page usage-bar shares, current-window tokens/cache, exact reset timestamps, or plan tier.
+Configure `OLLAMA_API_KEY` in the backend environment, or use `ollama_api_key.txt` in the active Hermes home with mode 600. The environment wins. No browser cookie is required for metered mode. The monitor retries after rate limits and marks retained data stale when a refresh fails. The optional CLI cron scripts use `/api/balance` with a key, otherwise the settings page.
 
 ### 6. Restart
 
@@ -110,7 +103,7 @@ The API fallback preserves aggregate usage percentages and request counts. It ca
 
 The Python backend resolves files through Hermes's `get_hermes_home()` on each call, including request-local profile overrides. Cookie/API-key files, plan choices, accounting (`state.db`), prices, histories, reports, and memory caches are profile-isolated. The paths shown above assume the default profile; use your active `HERMES_HOME` for a named profile. Renderer quota caches are also scoped by profile and connection.
 
-The default macOS profile keeps the legacy Keychain account `ollama`. A named home uses `ollama-<first 16 hex characters of SHA-256 of its resolved home path>` under the same service. A profile-local cookie file is the simplest portable setup. Set `OLLAMA_KEYCHAIN_ACCOUNT` only when you **deliberately want a shared Keychain item**. Environment credentials (`OLLAMA_API_KEY`) and plan overrides (`OLLAMA_PLAN`) are explicit process-level configuration, not implicit credential copying. The optional one-shot cron helpers also honor their launch-time Hermes home and Keychain identity; they remain cookie-only and do not support the API fallback. The standalone tool is independent and is unchanged by this backend update.
+The default macOS profile keeps the legacy Keychain account `ollama`. A named home uses `ollama-<first 16 hex characters of SHA-256 of its resolved home path>` under the same service. A profile-local cookie file is the simplest portable setup. Set `OLLAMA_KEYCHAIN_ACCOUNT` only when you **deliberately want a shared Keychain item**. Environment credentials (`OLLAMA_API_KEY`) and plan overrides (`OLLAMA_PLAN`) are explicit process-level configuration, not implicit credential copying. The optional one-shot cron helpers also honor their launch-time Hermes home and Keychain identity. The standalone script uses its own credentials or the default Hermes API-key file; it does not switch with the Desktop profile.
 
 Tokens and cookies stay in the backend. Failure responses carry sanitized source/status messages, never raw exception URLs or authorization headers. This is not affiliated with Ollama or Nous Research.
 
@@ -128,9 +121,25 @@ cp scripts/ollama_usage_daily.py ~/.hermes/scripts/
 
 The watchdog is **silent** until a threshold is crossed (no token cost, no spam). It also snapshots weekly usage into the history file, so history is recorded even when the desktop app is closed.
 
-## Cost methodology
+## Measured mode: what the numbers mean
 
-Ollama's authenticated settings page exposes aggregate quota utilization, per-model request counts, and each model's **share of the usage bar**. The public API exposes the first two, but not the bar shares. The plugin therefore uses the cookie-backed settings page first and the API only as a limited fallback.
+This version targets **session/weekly plans**, not monthly credit balances. With a key, a refresh reads [balance](https://docs.ollama.com/api/balance) and [cloud usage](https://docs.ollama.com/api/cloud-usage) (24h/hourly and 7d/daily, both `group_by=model`, scope `self`). No inference call is made. Allowance used is `100 − remaining_percent`. The provider's rolling totals are **not** the current quota windows: only whole buckets from reset minus 5 hours or 7 days to each response's `until` are counted, including the current partial bucket. Misaligned, incomplete or inconsistent series are rejected. Web search/fetch and the top-ten remainder stay visible but are not model tokens. Usage can arrive late.
+
+**Token coverage** is measured calls / named model requests. Cloud group totals win if complete. Otherwise, for each exact model ID the larger of two *overlapping* local samples is used, never their sum: timestamped Hermes events (preferred on ties), or `ollama-cloud` usage aggregates wholly inside the window. An aggregate straddling a boundary is excluded. More local calls than cloud requests is a conflict, not 100% coverage. This is a count comparison, not a join on provider request IDs. Use one Ollama account per profile; changing the account requires a fresh profile. Different machines or non-Hermes clients can create gaps.
+
+**API equivalent** = `(uncached × input rate + cache reads × cache rate + output × output rate) / 1,000,000`. Ollama's `input_tokens` includes cache hits; Hermes canonical input excludes them. Cache writes are treated as ordinary input. Reasoning is not added a second time. Without a published cache discount the regular input price applies. Rates are reference prices at refresh, not historical invoices. Manual rates take precedence; DeepSeek shows [direct pricing](https://api-docs.deepseek.com/quick_start/pricing) with a weekday UTC schedule and alternative all-off-peak vs all-peak scenarios (no holiday calendar). Other models use OpenRouter references or built-ins. Service fees and tax are excluded.
+
+**Relative cost** compares each observed model subtotal with the sum of priced subtotals, not with request share or quota share. The weekly subscription reference is `monthly price × 12 × 7 / 365.2425`. An incomplete sample is never presented as full savings. When a matching settings page is available, weekly bar allocation requires the same reset, counts, model set, near-identical utilization and a full model token sample. Quota-weighted plan value is an estimate, never a charge. A quota sample requires two successful snapshots at most 180 seconds apart with identical resets, nondecreasing gauges, no remainder and the same single model request increase in both windows. These are **percentage points (pp)**, not an official model price. Rounding and reporting lag remain possible. No extrapolation to unsampled traffic.
+
+History contains the last observed snapshot per week, not a claim that every week was complete. Once metered records exist, lifetime cost uses their stored subtotals and excludes older estimated-only rows. The legacy cookie-only estimator still works without a key. Only that mode uses average token profiles, `tokens_per_request`, and hypothetical cache rates. Keep credentials and usage files private.
+
+### Hermes event collector
+
+Enable the unified plugin in the Hermes process making the calls, not just the Desktop pane. On compatible builds its `post_api_request` hook writes `ollama-usage-events.sqlite3` in the active Hermes home, with timestamp, requested model, canonical token counts and a hashed request ID for deduplication. No prompts, completions, session IDs, URLs or keys are saved. The ledger grows locally until archived. Access to `state.db` is read-only. Without hooks or complete rows the dashboard still shows balances and request counts. Calls outside this profile are not automatically captured. Refreshing the dashboard does not enable recording on other hosts.
+
+## Legacy estimator (settings page only)
+
+The following average-based calculations apply only to the non-metered display.
 
 ### Estimated Ollama $/1M
 
@@ -149,7 +158,7 @@ $/req = uncached_input × input_rate
       + output         × output_rate
 ```
 
-The **API equivalent cost** section shows the actual $ cost of tokens already consumed on Ollama, priced as if they went through the API. Per model, a **cache-aware second line** shows the cost when the prompt tokens are split by your **real provider cache hit rate** (from other API keys — DeepSeek native, OpenRouter, etc.):
+In this mode, the API equivalent is a hypothetical cost using historic average token counts, not measured window tokens.
 
 ```text
 $/req (cached) = prompt × (1 − cache_rate) × input_rate
@@ -190,9 +199,8 @@ Manual entries merge on top of automatic data; a partial override does not hide 
 
 ## Caveats
 
-- **Cookie scraping is brittle** — if Ollama changes its settings markup or the cookie expires, the tool falls back to `/api/usage`; per-model Ollama $/1M remains unavailable until the cookie is refreshed.
-- The cookie is a login token — keep it private (Keychain, or `chmod 600` on the file).
-- API-equivalent values are estimates based on historical token mix, not Ollama's current-window token telemetry. They explain pay-per-token economics; they do not explain Ollama's proprietary quota percentage exactly.
+- Cookie scraping is brittle. Keep the cookie private; matching bars are optional.
+- API equivalents are not Ollama charges, regardless of coverage.
 - Works only in the Hermes **desktop** app (the backend loads in the Desktop API server; the chip/pane need the desktop UI). The `/ollama` slash command from the [community plugin](https://github.com/3L0935/hermes-plugins) covers CLI/TUI. For non-Hermes users, see the **Standalone CLI** below.
 
 ## Standalone CLI (no Hermes needed)
@@ -225,7 +233,7 @@ python standalone/ollama-cloud-watch.py --serve --host ::1 --port 8642
 
 **Recommended API-key setup:**
 ```bash
-install -m 600 /dev/null ~/.ollama-cloud-api-key.txt
+(umask 077; touch ~/.ollama-cloud-api-key.txt) && chmod 600 ~/.ollama-cloud-api-key.txt
 # Paste the key into that file, or export OLLAMA_API_KEY.
 ```
 
@@ -248,6 +256,7 @@ History is written to `~/.ollama-cloud-history.jsonl` and sessions to `~/.ollama
 python -I tests/test_parser.py
 python -I tests/test_backend.py
 python -I tests/test_cron.py
+python -I tests/test_precision.py
 node --check desktop/plugin.js
 node tests/test_frontend.mjs
 ```

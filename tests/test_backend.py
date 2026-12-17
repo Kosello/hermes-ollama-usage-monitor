@@ -240,6 +240,31 @@ class BackendTests(unittest.TestCase):
         self.assertNotIn("SECRET", json.dumps(result))
         self.assertNotIn("secret-token", json.dumps(result))
 
+    def test_expired_cookie_without_api_returns_sanitized_failure(self):
+        with patch.object(mod, "_load_cookie", return_value="dummy"), \
+                patch.object(mod, "_fetch_settings_page", return_value="<title>Sign in</title>"):
+            result = mod._fetch_usage()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "fetch_failed")
+        self.assertEqual(result["source_errors"], {"api": "not configured", "cookie": "invalid usage data"})
+        self.assertIsNone(mod._cache_for_profile()["data"])
+
+    def test_expired_cookie_during_api_outage_preserves_snapshot(self):
+        self.api_only(payload())
+        first = mod._fetch_usage()
+        with patch.object(mod, "_load_cookie", return_value="dummy"), \
+                patch.object(mod, "_fetch_settings_page", return_value="<title>Sign in</title>"), \
+                patch.object(mod, "_fetch_usage_api", side_effect=RuntimeError("SECRET")), \
+                patch.object(mod, "_record_history") as history, patch.object(mod, "_record_session") as sessions:
+            result = mod._fetch_usage(force=True)
+        self.assertTrue(result["stale"])
+        self.assertEqual(result["fetched_at"], first["fetched_at"])
+        self.assertEqual(result["weekly_used_pct"], first["weekly_used_pct"])
+        self.assertEqual(result["source_errors"], {"api": "request failed", "cookie": "invalid usage data"})
+        self.assertNotIn("SECRET", json.dumps(result))
+        history.assert_not_called()
+        sessions.assert_not_called()
+
     def test_cookie_out_of_range_cannot_write_history(self):
         html = self.html.replace("24.7%", "124.7%")
         with self.assertRaises(ValueError):

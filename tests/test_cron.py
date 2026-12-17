@@ -18,7 +18,7 @@ class CronTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="ollama-cron-")
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
-        p = patch.dict(os.environ, {"HERMES_HOME": str(self.home), "OLLAMA_COOKIE_SOURCE": "file", "OLLAMA_KEYCHAIN_ACCOUNT": ""})
+        p = patch.dict(os.environ, {"HERMES_HOME": str(self.home), "OLLAMA_API_KEY":"", "OLLAMA_COOKIE_SOURCE": "file", "OLLAMA_KEYCHAIN_ACCOUNT": ""})
         p.start()
         self.addCleanup(p.stop)
         self.modules = {}
@@ -95,6 +95,17 @@ class CronTests(unittest.TestCase):
             self.assertEqual(self.daily.main(), 0)
         self.assertEqual(out.getvalue().splitlines(), ["📊 Ollama Cloud: weekly 44.7% · session 81.6%"])
 
+
+    def test_key_only_for_both_cron_helpers(self):
+        raw=json.dumps({'included':{'session':{'remaining_percent':95.41},'weekly':{'remaining_percent':32.89}}}).encode()
+        (self.home/'ollama_api_key.txt').write_text('test')
+        with patch.object(self.daily.urllib.request,'urlopen',side_effect=[io.BytesIO(raw),io.BytesIO(raw)]) as send, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.daily.main(),0)
+            self.assertAlmostEqual(self.watch._fetch_weekly_pct(),67.11)
+        self.assertIn('67.11%',out.getvalue());self.assertIn('4.59%',out.getvalue())
+        for call in send.call_args_list:
+            self.assertEqual(call.args[0].full_url,'https://ollama.com/api/balance')
+            self.assertEqual(call.args[0].get_header('Authorization'),'Bearer test')
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

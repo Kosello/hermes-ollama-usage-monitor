@@ -61,7 +61,28 @@ def _load_cookie() -> str:
     return cookie
 
 
-def main() -> int:
+def _balance():
+    """Use only the official read-only balance; no cookie required with a key."""
+    key = os.environ.get('OLLAMA_API_KEY', '').strip()
+    path = get_hermes_home() / 'ollama_api_key.txt'
+    if not key and os.environ.get('OLLAMA_API_KEY_SOURCE', 'file') == 'file' and path.is_file():
+        key = path.read_text().strip()
+    if not key or key.startswith('__Secure-session'):
+        return None
+    req = urllib.request.Request('https://ollama.com/api/balance')
+    req.add_unredirected_header('Authorization', 'Bearer '+key)
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        limits = json.load(resp)['included']
+    result = []
+    for scope in ('weekly', 'session'):
+        n = limits[scope]['remaining_percent']
+        if isinstance(n, bool) or not isinstance(n, (int,float)) or not 0 <= n <= 100:
+            raise ValueError('Invalid quota')
+        result.append(round(100-n, 8))
+    return result
+
+
+def _cookie_quota():
     cookie = _load_cookie()
     req = urllib.request.Request(
         SETTINGS_URL,
@@ -84,21 +105,28 @@ def main() -> int:
     if not 0 <= w <= 100 or (s is not None and not 0 <= s <= 100):
         raise ValueError("Invalid usage percentage")
 
+    return w, s
+
+
+def main() -> int:
+    balance = _balance()
+    w, s = balance if balance is not None else _cookie_quota()
+    digits = 2 if balance is not None else 1
     # Top model from the latest history record (best effort)
     top = None
     try:
         lines = HISTORY_FILE.read_text().splitlines()
         if lines:
             rec = json.loads(lines[-1])
-            models = rec.get("models") or []
+            models = [r for r in rec.get('models',[]) if r.get('kind','model') == 'model']
             if models:
                 top = max(models, key=lambda m: m.get("share_pct") or 0).get("model")
     except (OSError, json.JSONDecodeError):
         pass
 
-    parts = [f"📊 Ollama Cloud: weekly {w:.1f}%"]
+    parts = [f"📊 Ollama Cloud: weekly {w:.{digits}f}%"]
     if s is not None:
-        parts.append(f"session {s:.1f}%")
+        parts.append(f"session {s:.{digits}f}%")
     if top:
         parts.append(f"top: {top}")
     print(" · ".join(parts))

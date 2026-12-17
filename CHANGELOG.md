@@ -4,6 +4,13 @@ All notable changes to **Ollama Usage Monitor** (Hermes plugin).
 
 The format follows [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Precision metering (development)
+- Prefer official balance and usage APIs; count requests inside each allowance window and separate web traffic and unassigned requests.
+- Show measured token coverage, cache-aware reference cost, relative shares and pricing scenarios. Preserve measured snapshot costs; do not infer missing activity from request volume.
+- Collect deduplicated Hermes token events, without saving prompts or responses.
+
 ## [1.5.0]
 
 ### Fixed

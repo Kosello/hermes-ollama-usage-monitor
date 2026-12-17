@@ -32,6 +32,8 @@ jobs:
           python -I tests/test_parser.py
           python -I tests/test_backend.py
           python -I tests/test_cron.py
+          python -I tests/test_precision.py
+          python -m py_compile __init__.py backend/__init__.py standalone/ollama-cloud-watch.py
 
       - name: Node syntax check
         uses: actions/setup-node@v4

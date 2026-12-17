@@ -74,8 +74,32 @@ def _load_cookie() -> str:
     return cookie
 
 
+def _balance():
+    """Use only the official read-only balance; no cookie required with a key."""
+    key = os.environ.get('OLLAMA_API_KEY', '').strip()
+    path = get_hermes_home() / 'ollama_api_key.txt'
+    if not key and os.environ.get('OLLAMA_API_KEY_SOURCE', 'file') == 'file' and path.is_file():
+        key = path.read_text().strip()
+    if not key or key.startswith('__Secure-session'):
+        return None
+    req = urllib.request.Request('https://ollama.com/api/balance')
+    req.add_unredirected_header('Authorization', 'Bearer '+key)
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        limits = json.load(resp)['included']
+    result = []
+    for scope in ('weekly', 'session'):
+        n = limits[scope]['remaining_percent']
+        if isinstance(n, bool) or not isinstance(n, (int,float)) or not 0 <= n <= 100:
+            raise ValueError('Invalid quota')
+        result.append(round(100-n, 8))
+    return result
+
+
 def _fetch_weekly_pct() -> float:
     """Fresh fetch — minimal parse of the settings page (weekly % only)."""
+    balance = _balance()
+    if balance is not None:
+        return balance[0]
     cookie = _load_cookie()
     req = urllib.request.Request(
         SETTINGS_URL,
@@ -114,7 +138,7 @@ def _record_history(weekly_pct: float) -> None:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if rec.get("week") == week and rec.get("models"):
+                if rec.get("week") == week and (rec.get("models") or rec.get("weekly_meter")):
                     # This minimal cron snapshot must not replace rich backend data.
                     return
                 if rec.get("week") != week:

@@ -696,3 +696,35 @@ test('minimal economics, per-model cost/cache details, percentages, settings and
   for (const name of ['Free', 'Pro', 'Max']) assert.ok(button(pane.tree, name))
   assert.ok(button(pane.tree, 'Done'))
 })
+
+test('lifetime pricing distinguishes missing break-even from a real zero', () => {
+  const h = harness()
+  h.seed(FRESH)
+  h.seed({ ok: true, models: [
+    { model: 'metered', api_effective_per_1m: 3, api_break_even_cache_pct: null },
+    { model: 'zero', api_effective_per_1m: 3, api_break_even_cache_pct: 0 }
+  ] }, 'lifetime-break-even')
+  const pane = h.mount('pane')
+  button(pane.tree, 'Lifetime break-even & price comparison▸').props.onClick()
+  const tree = pane.render()
+  const row = model => text(nodes(tree, node => node.key === model))
+  assert.match(row('metered'), /Break-even unavailable/)
+  assert.doesNotMatch(row('metered'), /API always cheaper/)
+  assert.match(row('zero'), /0% \(API always cheaper\)/)
+})
+
+test('partial measurements show denominators, tool traffic, price share and no savings claim', () => {
+  const h = harness()
+  const row = { model:'test:1214', kind:'model', requests:8, observed_requests:6, token_basis:'Hermes events',
+    rate_source:'manual', api_weekly_cost:0.0000705, priced_cost_share_pct:100, share_pct:80 }
+  const meter = { requests:10, model_requests:8, observed_requests:6, priced_requests:6,
+    web_requests:2, other_requests:0, conflicts:0, missing_requests:2, complete:false }
+  h.seed({ ...FRESH, meter_version:2, weekly_meter:meter, weekly_models:[row],
+    weekly_used_pct:43.61, api_known_window_total:0.0000705, api_window_total:null,
+    quota_samples:{'test:1214':{requests:2,intervals:1,weekly_pp:0.04,session_pp:0.2}} })
+  const pane=h.mount('pane')
+  const s=text(pane.tree)
+  for (const term of ['43.61% used','6/8','2 web','Weekly subtotal','<$0.0001','100% of priced cost',
+    'Hermes events','manual','0.04 pp','not a bill']) assert.ok(s.includes(term),term)
+  assert.doesNotMatch(s,/below plan|below API|savings|Weekly:  \$0.0000/i)
+})
