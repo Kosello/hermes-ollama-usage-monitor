@@ -1,5 +1,5 @@
 name: ollama-usage-monitor
-version: "1.5.0"
-description: "Ollama Cloud usage monitor — cookie-first usage bars, per-model Plan vs API economics, cache break-even analysis, real provider cache rates, cache-aware API cost, lifetime break-even, and weekly history."
+version: "1.6.0-dev"
+description: "Ollama Cloud quota, model requests, measured token coverage and cache-aware API cost comparisons."
 author: kosello
 kind: backend

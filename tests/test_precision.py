@@ -192,4 +192,83 @@ class Meter(unittest.TestCase):
         m._resolve_api_prices.return_value=({'demo:1214':(2,8,None)},'no discount')
         self.assertAlmostEqual(m._api_to_usage(sample())['api_window_total'],1.6)
 
+    def test_isolated_quota_samples_only(self):
+        import copy
+        d=m._api_to_usage(sample()); d['ok']=True
+        m._record_history(d)
+        nxt=copy.deepcopy(d)
+        for period in ('session','weekly'):
+            nxt[period+'_models'][0]['requests']+=2
+            nxt[period+'_until_iso']=(NOW+timedelta(seconds=60)).isoformat()
+            nxt[period+'_used_pct']+=0.1
+        m._record_history(nxt);m._record_history(nxt)
+        self.assertEqual(nxt['quota_samples']['demo:1214']['requests'],2)
+        self.assertAlmostEqual(nxt['quota_samples']['demo:1214']['weekly_pp'],.1)
+        for case in ('mixed','reset','rollback','remainder','gap','lag'):
+            x=copy.deepcopy(nxt)
+            for period in ('session','weekly'):
+                x[period+'_until_iso']=(NOW+timedelta(seconds=3600 if case=='gap' else 120)).isoformat()
+                x[period+'_models'][0]['requests']+=1
+                x[period+'_used_pct']+=.1
+            if case=='mixed':x['weekly_models'].append(dict(model='web_fetch',requests=1,kind='web'))
+            if case=='remainder':x['weekly_models'].append(dict(model='Other',requests=1,kind='remainder'))
+            if case=='rollback':x['weekly_used_pct']=0
+            if case=='reset':x['session_reset_iso']='2026-12-17T19:00:00Z'
+            if case=='lag':x['session_models'][0]['requests']-=1
+            with self.subTest(case=case):self.assertIsNone(m._single_model_delta(m._counters(nxt),m._counters(x)))
+
+    def test_same_week_never_replaced_by_a_weaker_snapshot(self):
+        self.set_rates();self.backfill(6);self.api_only(sample());m._fetch_usage()
+        path=self.home/m.HISTORY_FILE
+        with patch.object(m,'_week_key',return_value='2026-12-14'):
+            m._record_history({'ok':True,'weekly_used_pct':77,'source':'cookie','weekly_models':[]})
+        self.assertEqual(json.loads(path.read_text())['weekly_meter']['priced_requests'],6)
+
+    def test_agreed_cookie_bars_only_with_full_tokens(self):
+        self.set_rates();self.backfill(6);d=m._api_to_usage(sample())
+        page=dict(weekly_reset_iso=d['weekly_reset_iso'],weekly_used_pct=43.6,
+                  weekly_models=[dict(model='demo:1214',requests=6,share_pct=100)])
+        m._attach_bars(d,page)
+        self.assertAlmostEqual(d['weekly_models'][0]['plan_pct_of_api'],100*(20/m.WEEKS_PER_MONTH)*.4361/.85)
+        page['weekly_models'][0]['requests']=5
+        d=m._api_to_usage(sample());m._attach_bars(d,page)
+        self.assertIsNone(d['weekly_models'][0]['plan_pct_of_api'])
+
+    def test_standalone_render_and_cli_across_partial_and_empty_coverage(self):
+        import contextlib
+        import os
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('watch',base['ROOT']/'standalone'/'ollama-cloud-watch.py')
+        assert spec and spec.loader
+        w=importlib.util.module_from_spec(spec)
+        with patch.dict(os.environ, {'HOME':str(self.home)}):spec.loader.exec_module(w)
+        w.STATE_DB = self.home/'state.db'
+        w._resolve_api_prices=lambda:({'demo:1214':(2,8,0.5)},'test rates')
+        for present in (False,True):
+            if present:self.backfill()
+            d=w._api_to_usage(sample());d['ok']=True
+            w._record_history(d,w.HISTORY_FILE)
+            history=w._load_history(w.HISTORY_FILE)
+            with contextlib.redirect_stdout(io.StringIO()) as out, patch.object(w,'_check_for_update',return_value={}):
+                w.print_usage(d); html=w._generate_html(d,history,[])
+            for s in (out.getvalue(),html):
+                self.assertIn('4/6' if present else '0/6',s)
+                self.assertIn('43.61%',s)
+                self.assertNotIn('requests × historical',s)
+                if present:self.assertIn('Weekly subtotal',s)
+
+    def test_peak_scenario_bounds_are_not_spot_invoices(self):
+        x=sample()
+        for r in x['daily']['buckets']:
+            r['groups'][0].update(model='deepseek-v4.1-flash:1214', input_tokens=1000000,cached_input_tokens=500000,output_tokens=100000)
+        with patch.object(m,'_is_deepseek_peak_now',return_value=True):
+            d=m._api_to_usage(x)
+        self.assertAlmostEqual(d['weekly_meter']['low_usd'],.546)
+        self.assertAlmostEqual(d['weekly_meter']['high_usd'],1.092)
+        self.assertAlmostEqual(d['api_known_window_total'],1.092)
+        with patch.object(m,'_load_manual_price_overrides',return_value={'prices':{'deepseek-v4.1-flash':(1,1,1)},'tokens':{}}):
+            d=m._api_to_usage(x)
+        self.assertEqual(d['weekly_meter']['low_usd'],d['weekly_meter']['high_usd'])
+        self.assertEqual(d['api_known_window_total'],4.4)
+
 if __name__ == '__main__': unittest.main()

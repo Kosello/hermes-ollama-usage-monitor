@@ -2,8 +2,8 @@
  * Ollama Cloud Usage — Hermes desktop plugin.
  *
  * Shows Ollama Cloud session/weekly usage in a statusbar chip and a pane.
- * Cookie-backed settings data provides per-model quota weights; the official
- * usage API is the limited fallback. Credentials stay in the plugin backend.
+ * Official balance and usage provide counters. Matched settings bars are
+ * optional allocation estimates. Credentials stay in the plugin backend.
  */
 
 import { atom, cn, haptic, host, PALETTE_AREA, queryClient, Tip, useQuery, useQueryClient, useValue } from '@hermes/plugin-sdk'
@@ -221,6 +221,10 @@ function fmtUsd(n, digits = 4) {
   if (n == null) return '?'
   const d = Math.abs(n) < 0.0001 && n !== 0 ? 6 : digits
   return Number(n).toFixed(d)
+}
+
+function amount(n) {
+  return n > 0 && n < 0.0001 ? '<$0.0001' : `$${n.toFixed(4)}`
 }
 
 function fmtPerMillion(n) {
@@ -573,7 +577,7 @@ function UsagePane({ ctx }) {
     }
 
     // ── subscription vs API headline ──
-    if (settings.savings && apiComparisonTotal != null) {
+    if (settings.savings && apiComparisonTotal != null && (!data.weekly_meter || apiComparisonComplete)) {
       const difference = apiComparisonTotal - planEquivalent
       const subscriptionWins = difference >= 0
       const title = apiComparisonComplete
@@ -618,7 +622,7 @@ function UsagePane({ ctx }) {
                 ? jsx('span', { className: 'text-(--ui-text-quaternary)', children: ' · reset not exposed' })
                 : jsx('span', { className: 'text-(--ui-text-quaternary)', children: ` · ${data.reset_estimated ? 'est. reset in' : 'resets in'} ${data.session_reset || '?'}` })
             ]}),
-            jsx('span', { className: pctColor(s), children: s != null ? `${s.toFixed(1)}% used` : 'n/a' })
+            jsx('span', { className: pctColor(s), children: s != null ? `${s.toFixed(data.meter_version ? 2 : 1)}% used` : 'n/a' })
           ]}),
           jsx('div', { className: 'flex items-center justify-between gap-2', children: [
             jsxs('span', { className: 'truncate', children: [
@@ -627,10 +631,54 @@ function UsagePane({ ctx }) {
                 ? jsx('span', { className: 'text-(--ui-text-quaternary)', children: ' · reset not exposed' })
                 : jsx('span', { className: 'text-(--ui-text-quaternary)', children: ` · ${data.reset_estimated ? 'est. reset in' : 'resets in'} ${data.weekly_reset || '?'}` })
             ]}),
-            jsx('span', { className: pctColor(w), children: w != null ? `${w.toFixed(1)}% used` : 'n/a' })
+            jsx('span', { className: pctColor(w), children: w != null ? `${w.toFixed(data.meter_version ? 2 : 1)}% used` : 'n/a' })
           ]})
         ]
       }))
+    }
+
+    // Keep counters and assumptions separate from the dollars-only section.
+    if (data.weekly_meter && settings.limits) {
+      const meter = data.weekly_meter
+      const lines = []
+      for (const [label, m] of [['Session', data.session_meter], ['Week', meter]]) {
+        if (!m) continue
+        lines.push(`${label}: ${m.observed_requests}/${m.model_requests} model calls metered · ${m.web_requests} web` +
+          (m.other_requests ? ` · ${m.other_requests} unattributed` : '') +
+          (m.conflicts ? ` · ${m.conflicts} count conflicts` : ''))
+      }
+      lines.push(`${meter.priced_requests} priced · ${data.plan || 'Assumed Pro'} $${planEquivalent.toFixed(2)}/week`)
+      for (const r of data.weekly_models || []) {
+        if (r.kind !== 'model') continue
+        const share = r.priced_cost_share_pct == null ? 'not priced' : `${Number(r.priced_cost_share_pct.toFixed(1))}% of priced cost`
+        lines.push(`${r.model}: ${r.observed_requests}/${r.requests} · ${share}` +
+          `\n${r.token_basis}${r.rate_source ? ` · ${r.rate_source}` : ''}`)
+      }
+      if (meter.low_usd != null && meter.high_usd > meter.low_usd) {
+        lines.push(`Week · DeepSeek off-peak vs peak: ${amount(meter.low_usd)} – ${amount(meter.high_usd)}`)
+      }
+      lines.push('Current rates on recorded tokens, not a bill. Account counts may lag.')
+      if (!meter.complete) lines.push('Partial comparison. Missing calls are not estimated.')
+      rows.push(jsx(Collapsible, {
+        title: 'Measurement coverage', defaultOpen: true,
+        children: jsx('div', { className: 'whitespace-pre-line text-xs text-(--ui-text-secondary) tabular-nums', children: lines.join('\n') })
+      }))
+      const samples = Object.entries(data.quota_samples || {})
+      if (samples.length) rows.push(jsx(Collapsible, {
+        title: 'Weekly quota samples', defaultOpen: true,
+        children: [
+          ...samples.map(([name, v]) => jsx('div', {
+            className: 'text-xs tabular-nums',
+            children: `${name} · ${v.requests} calls · ${v.weekly_pp} pp` +
+              (v.weekly_pp > 0 ? ` · ~${(1000*v.weekly_pp/v.requests).toFixed(2)} pp/1k calls` : ' · below resolution')
+          }, name)),
+          jsx('div', { className: 'text-(--ui-text-quaternary) text-xs',
+            children: 'Percentage points during single-model intervals only. Rounded, possibly delayed, not a tariff.' })
+        ]
+      }))
+    } else if (data.source === 'cookie' && settings.limits) {
+      rows.push(jsx('div', { className: 'text-xs text-(--ui-text-secondary)',
+        children: 'Settings page only. Token counts and costs use historical estimates.' }))
     }
 
     // ── session per model ──
@@ -694,7 +742,7 @@ function UsagePane({ ctx }) {
             ),
             jsx('div', {
               className: 'text-(--ui-text-quaternary) mt-1',
-              children: 'Historical Hermes averages, not current-window Ollama telemetry. Missing cache prices use the normal input rate.'
+              children: data.meter_version ? 'Recorded prompt tokens include cache reads. Missing cache prices use the input rate.' : 'Historical Hermes averages, not current-window Ollama telemetry. Missing cache prices use the normal input rate.'
             })
           ]
         }))
@@ -706,7 +754,7 @@ function UsagePane({ ctx }) {
       const known = data.weekly_models.filter(m => m.total_in_tokens != null)
       if (known.length > 0) {
         rows.push(jsx(Collapsible, {
-          title: SECTION_LABELS.token_volume,
+          title: data.meter_version ? 'Recorded token volume' : SECTION_LABELS.token_volume,
           defaultOpen: false,
           children: [
             known.map(m =>
@@ -722,7 +770,7 @@ function UsagePane({ ctx }) {
             ),
             jsx('div', {
               className: 'text-(--ui-text-quaternary) mt-1',
-              children: 'Estimated current quota-window volume: Ollama requests × historical average tokens/request'
+              children: data.meter_version ? 'Recorded volume only. Input includes cache reads.' : 'Estimated current quota-window volume: Ollama requests × historical average tokens/request'
             })
           ]
         }))
@@ -741,7 +789,7 @@ function UsagePane({ ctx }) {
         children: jsxs('div', { className: 'space-y-1', children: [
           sessionTotal != null ? jsx('div', {
             className: 'text-(--ui-text-primary) tabular-nums text-sm',
-            children: `Session: $${sessionTotal.toFixed(4)}`
+            children: `${data.session_meter && !data.session_meter.complete ? 'Session subtotal' : 'Session'}: ${amount(sessionTotal)}`
           }) : null,
           sessionModels.length > 0 ? jsxs('div', { className: 'space-y-0.5 ml-2', children: [
             ...sessionModels.map(m => jsxs('div', {
@@ -749,7 +797,7 @@ function UsagePane({ ctx }) {
               children: [
                 jsx('span', { className: 'truncate text-(--ui-text-quaternary)', children: m.model }),
                 jsxs('span', { className: 'shrink-0 text-(--ui-text-secondary) text-right', children: [
-                  `$${m.api_session_cost.toFixed(4)}`,
+                  amount(m.api_session_cost),
                   m.api_session_cost_cached != null ? jsx('div', {
                     className: 'text-(--ui-text-quaternary) text-[0.625rem]',
                     children: `with cache (${m.api_real_cache_pct != null ? m.api_real_cache_pct.toFixed(0) : '?'}%): $${m.api_session_cost_cached.toFixed(4)}`
@@ -760,7 +808,7 @@ function UsagePane({ ctx }) {
           ]}) : null,
           weeklyTotal != null ? jsx('div', {
             className: 'text-(--ui-text-primary) tabular-nums text-sm',
-            children: `Weekly:  $${weeklyTotal.toFixed(4)}`
+            children: `${data.weekly_meter && !data.weekly_meter.complete ? 'Weekly subtotal' : 'Weekly'}:  ${amount(weeklyTotal)}`
           }) : null,
           weeklyModels.length > 0 ? jsxs('div', { className: 'space-y-0.5 ml-2', children: [
             ...weeklyModels.map(m => jsxs('div', {
@@ -768,7 +816,7 @@ function UsagePane({ ctx }) {
               children: [
                 jsx('span', { className: 'truncate text-(--ui-text-quaternary)', children: m.model }),
                 jsxs('span', { className: 'shrink-0 text-(--ui-text-secondary) text-right', children: [
-                  `$${m.api_weekly_cost.toFixed(4)}`,
+                  amount(m.api_weekly_cost),
                   m.api_weekly_cost_cached != null ? jsx('div', {
                     className: 'text-(--ui-text-quaternary) text-[0.625rem]',
                     children: `with cache (${m.api_real_cache_pct != null ? m.api_real_cache_pct.toFixed(0) : '?'}%): $${m.api_weekly_cost_cached.toFixed(4)}`
@@ -777,6 +825,10 @@ function UsagePane({ ctx }) {
               ]
             }, 'w-' + m.model))
           ]}) : null,
+          lifetimeBE?.api_lifetime_known_total != null && lifetimeBE.api_lifetime_total == null ? jsx('div', {
+            className: 'text-(--ui-text-primary) tabular-nums text-sm',
+            children: `Lifetime subtotal: ${amount(lifetimeBE.api_lifetime_known_total)}`
+          }) : null,
           lifetimeBE && lifetimeBE.api_lifetime_total != null ? jsx('div', {
             className: 'text-(--ui-text-primary) tabular-nums text-sm',
             children: `Lifetime: $${lifetimeBE.api_lifetime_total.toFixed(4)}${lifetimeBE.api_lifetime_total_cached != null ? ` (with cache: $${lifetimeBE.api_lifetime_total_cached.toFixed(4)})` : ''}`
@@ -787,7 +839,7 @@ function UsagePane({ ctx }) {
               children: [
                 jsx('span', { className: 'truncate text-(--ui-text-quaternary)', children: m.model }),
                 jsxs('span', { className: 'shrink-0 text-(--ui-text-secondary) text-right', children: [
-                  `$${m.api_lifetime_cost.toFixed(4)}`,
+                  amount(m.api_lifetime_cost),
                   m.api_lifetime_cost_cached != null ? jsx('div', {
                     className: 'text-(--ui-text-quaternary) text-[0.625rem]',
                     children: `with cache (${m.api_real_cache_pct != null ? m.api_real_cache_pct.toFixed(0) : '?'}%): $${m.api_lifetime_cost_cached.toFixed(4)}`
@@ -798,7 +850,7 @@ function UsagePane({ ctx }) {
           ]}) : null,
           jsx('div', {
             className: 'text-(--ui-text-quaternary) text-[0.6875rem] mt-1',
-            children: 'Estimated API cost of tokens already consumed on Ollama Cloud this window.'
+            children: 'API equivalent at reference rates, not a charge.'
           })
         ]})
       }))
@@ -815,9 +867,9 @@ function UsagePane({ ctx }) {
         children: jsxs('div', { className: 'space-y-1', children: [
           jsx('div', {
             className: 'text-(--ui-text-quaternary) text-xs',
-            children: data.source === 'cookie'
+            children: (data.source === 'cookie' || data.has_usage_bars)
               ? `Settings usage bars · ${pricedModels.length} API-priced models`
-              : 'API fallback · per-model Ollama price unavailable'
+              : 'No matched usage bars · per-model Ollama price unavailable'
           }),
           jsx('div', {
             className: 'rounded border border-(--ui-stroke-secondary) overflow-hidden',
@@ -846,13 +898,13 @@ function UsagePane({ ctx }) {
               }, m.model)
             })
           }),
-          jsx('div', { className: 'text-(--ui-text-quaternary) text-[0.625rem]', children: 'Ollama $/1M = 7-day plan price × observed quota fraction × normalized bar share ÷ estimated tokens. * cache discount not published.' })
+          jsx('div', { className: 'text-(--ui-text-quaternary) text-[0.625rem]', children: 'Ollama $/1M = 7-day plan price × observed quota fraction × normalized bar share ÷ model tokens. * cache discount not published.' })
         ]})
       }))
     }
 
     // ── Plan vs API with cache: same comparison, API priced at real cache rate ──
-    if (settings.cost_efficiency_cached && data.source === 'cookie') {
+    if (settings.cost_efficiency_cached && (data.source === 'cookie' || data.has_usage_bars)) {
       const cachedModels = (data.weekly_models || []).filter(
         m => m.api_effective_per_1m_cached != null
       )
@@ -900,7 +952,7 @@ function UsagePane({ ctx }) {
     }
 
     // ── API usage percentage: just the Ollama/API ratio per model ──
-    if (settings.usage_pct && data.source === 'cookie') {
+    if (settings.usage_pct && (data.source === 'cookie' || data.has_usage_bars)) {
       const pricedModels = (data.weekly_models || []).filter(
         m => m.plan_pct_of_api != null
       )
@@ -945,9 +997,9 @@ function UsagePane({ ctx }) {
         children: jsxs('div', { className: 'space-y-1', children: [
           jsx('div', {
             className: 'text-(--ui-text-quaternary) text-xs',
-            children: data.source === 'cookie'
+            children: (data.source === 'cookie' || data.has_usage_bars)
               ? 'Effective $/1M — subscription allocation vs pay-per-token API'
-              : 'API fallback — per-model Ollama price unavailable'
+              : 'No matched usage bars — per-model Ollama price unavailable'
           }),
           jsx('div', {
             className: 'rounded border border-(--ui-stroke-secondary) overflow-hidden',
@@ -970,13 +1022,13 @@ function UsagePane({ ctx }) {
               })
             })
           }),
-          jsx('div', { className: 'text-(--ui-text-quaternary) text-[0.625rem]', children: 'Ollama: subscription allocated by usage-bar share. API: pay-per-token estimate.' })
+          jsx('div', { className: 'text-(--ui-text-quaternary) text-[0.625rem]', children: 'Ollama: allocation only when usage bars match. API: pay-per-token estimate.' })
         ]})
       }))
     }
 
     // ── Cache break-even: at what cache hit rate does the API get cheaper? ──
-    if (settings.cache_break_even && data.source === 'cookie') {
+    if (settings.cache_break_even && (data.source === 'cookie' || data.has_usage_bars)) {
       const beRows = (data.weekly_models || []).filter(m => m.api_break_even_cache_pct != null)
       if (beRows.length > 0) {
         rows.push(jsx(Collapsible, {
@@ -1030,7 +1082,8 @@ function UsagePane({ ctx }) {
             children: ltModels.map(m => {
               const be = m.api_break_even_cache_pct
               let beLine
-              if (be > 100) beLine = '>100% (plan always cheaper)'
+              if (be == null) beLine = 'Break-even unavailable'
+              else if (be > 100) beLine = '>100% (plan always cheaper)'
               else if (be <= 0) beLine = '0% (API always cheaper)'
               else beLine = `API cheaper above ${be.toFixed(0)}% cache hit`
               if (m.api_real_cache_pct != null) beLine += ` · real API: ${m.api_real_cache_pct.toFixed(0)}%`

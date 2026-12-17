@@ -3,6 +3,6 @@
   "label": "Ollama Usage Monitor",
   "description": "Ollama Cloud usage monitor — official quota telemetry, plan economics, and API-equivalent estimates.",
   "icon": "Cloud",
-  "version": "1.5.0",
+  "version": "1.6.0-dev",
   "api": "plugin_api.py"
 }
