@@ -217,13 +217,158 @@ def _load_api_key() -> str | None:
 
 
 def _fetch_usage_api(api_key: str) -> dict:
-    """GET https://ollama.com/api/usage — no cookie, no HTML parsing."""
-    req = urllib.request.Request(
-        API_USAGE_URL,
-        headers={"Authorization": api_key, "User-Agent": "hermes-ollama-usage-monitor/1.0"},
-    )
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    """One read-only sample. Never forward the bearer token across redirects."""
+    def get(path):
+        req = urllib.request.Request('https://ollama.com/api/' + path,
+                                     headers={'Accept': 'application/json'})
+        req.add_unredirected_header('Authorization', 'Bearer ' + api_key.strip())
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return json.load(resp)
+
+    balance = get('balance')
+    included = balance.get('included')
+    if not isinstance(included, dict) or not all(k in included for k in ('session', 'weekly')):
+        # Monthly credit plans have no 5h/weekly windows. Do not invent them.
+        raise ValueError('Not a session/weekly plan')
+    return {'included': included, 'hourly': get('usage?range=24h&group_by=model'),
+            'daily': get('usage?range=7d&group_by=model')}
+
+
+def _instant(value):
+    if not isinstance(value, str):
+        raise ValueError('Missing timestamp')
+    dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if dt.tzinfo is None:
+        raise ValueError('Naive timestamp')
+    return dt.astimezone(timezone.utc)
+
+
+def _count(n):
+    if type(n) is not int or n < 0:
+        raise ValueError('Invalid counter')
+    return n
+
+
+def _window(series, start, reset, hourly):
+    """Slice [start, as_of) only at real bucket edges, never prorate requests."""
+    step = timedelta(hours=1) if hourly else timedelta(days=1)
+    if (not isinstance(series, dict) or series.get('scope') != 'self'
+            or series.get('group_by') != 'model'
+            or series.get('range') != ('24h' if hourly else '7d')
+            or series.get('granularity') != ('hour' if hourly else 'day')
+            or not isinstance(series.get('buckets'), list)):
+        raise ValueError('Unknown series')
+    cursor, end = _instant(series.get('from')), _instant(series.get('until'))
+    if not cursor <= start <= end < reset or (start - cursor) % step:
+        raise ValueError('Unaligned boundary or reset during sample')
+    rows = {}
+    count = rolling = 0
+    for bucket in series['buckets']:
+        if not isinstance(bucket, dict) or _instant(bucket.get('from')) != cursor:
+            raise ValueError('Missing, duplicate or reordered bucket')
+        stop = _instant(bucket.get('until'))
+        if stop != min(cursor + step, end) or stop <= cursor:
+            raise ValueError('Inconsistent time series')
+        include = cursor >= start
+        cursor = stop
+        groups = bucket.get('groups')
+        if not isinstance(groups, list):
+            raise ValueError('Missing groups')
+        seen = set()
+        size = 0
+        for g in groups + ([bucket['remainder']] if 'remainder' in bucket else []):
+            if not isinstance(g, dict):
+                raise ValueError('Invalid group')
+            other = g is bucket.get('remainder')
+            name = 'Other (unattributed)' if other else g.get('model')
+            if not isinstance(name, str) or not name.strip() or name in seen:
+                raise ValueError('Invalid or duplicate model')
+            seen.add(name)
+            n = _count(g.get('request_count'))
+            size += n
+            if not include or not n:
+                continue
+            kind = 'remainder' if other else 'web' if name in ('web_search','web_fetch') else 'model'
+            row = rows.setdefault(name, dict(model=name, kind=kind, requests=0,
+                                             reported_tokens=[0, 0, 0], ollama_usage_usd=0.0))
+            row['requests'] += n
+            # Cloud input INCLUDES cache; Hermes canonical input does not.
+            fields = ('input_tokens', 'cached_input_tokens', 'output_tokens')
+            if all(k in g for k in fields):
+                prompt, cached, output = (_count(g[k]) for k in fields)
+                tokens = [_count(prompt - cached), cached, output]
+                if row['reported_tokens'] is not None:
+                    row['reported_tokens'] = [a+b for a,b in zip(row['reported_tokens'], tokens)]
+            else:
+                row['reported_tokens'] = None
+            usd = g.get('usage_usd')
+            if usd is None:
+                row['ollama_usage_usd'] = None
+            elif type(usd) not in (int,float) or not math.isfinite(usd) or usd < 0:
+                raise ValueError('Invalid usage value')
+            elif row['ollama_usage_usd'] is not None:
+                row['ollama_usage_usd'] += usd
+        if size != _count(bucket.get('request_count')):
+            raise ValueError('Grouped requests do not reconcile')
+        rolling += size
+        if include:
+            count += size
+    if cursor != end or not series['buckets'] or rolling != _count(series['totals'].get('request_count')):
+        raise ValueError('Incomplete series')
+    for row in rows.values():
+        row['share_pct'] = round(100 * row['requests'] / count, 2)
+    return sorted(rows.values(), key=lambda r:-r['requests']), end
+
+
+def _attach_bars(data, page):
+    """Never interpret the model request histogram as quota weights."""
+    try:
+        page_rows = page['weekly_models']
+        by_name = {r['model']: r for r in page_rows}
+        if (_instant(page['weekly_reset_iso']) != _instant(data['weekly_reset_iso'])
+                or len(page_rows) != len(by_name) or len(by_name) != len(data['weekly_models'])
+                or abs(page['weekly_used_pct'] - data['weekly_used_pct']) > 0.11):
+            return
+        weights = {}
+        for row in data['weekly_models']:
+            bar = by_name[row['model']]
+            if (row['kind'] == 'remainder' or row['requests'] != bar['requests']
+                    or not 0 <= bar['share_pct'] <= 100):
+                return
+            weights[row['model']] = bar['share_pct']
+        if not 99 <= sum(weights.values()) <= 101:
+            return
+    except (ValueError, KeyError, TypeError):
+        return
+    for row in data['weekly_models']:
+        row['bar_share_pct'] = weights[row['model']]
+    data['has_usage_bars'] = True
+
+
+def _cloud_usage(payload, plan):
+    data = dict(plan=plan, source='api', meter_version=2, share_basis='requests',
+                reset_estimated=False, reset_unavailable=False)
+    for period, series, span in [('session','hourly',timedelta(hours=5)),
+                                  ('weekly','daily',timedelta(days=7))]:
+        block = payload['included'].get(period)
+        remaining = block.get('remaining_percent') if isinstance(block,dict) else None
+        if not isinstance(remaining, (int, float)) or isinstance(remaining, bool) or not 0 <= remaining <= 100:
+            raise ValueError('Invalid remaining quota')
+        iso = block.get('resets_at')
+        reset = _instant(iso)
+        start = reset - span
+        rows, end = _window(payload.get(series), start, reset, period == 'session')
+        data[period+'_models'] = rows
+        data[period+'_start_iso'] = start.isoformat()
+        data[period+'_until_iso'] = end.isoformat()
+        data[period+'_reset_iso'] = iso
+        data[period+'_reset'] = _relative_reset(iso)
+        data[period+'_used_pct'] = round(100 - remaining, 8)
+    if abs(_instant(data['session_until_iso']) - _instant(data['weekly_until_iso'])) > timedelta(minutes=1):
+        raise ValueError('Inconsistent sample times')
+    data['models'] = data['session_models']
+    _enrich_with_costs(data)
+    return data
 
 
 PLAN_FILE = "ollama-usage-plan.txt"
@@ -275,6 +420,8 @@ def _api_to_usage(api_data: dict, html: str = "") -> dict:
     We compute *request share* from request counts, never quota share. Reset
     timestamps remain unavailable. Both paths run the same cost enrichment.
     """
+    if isinstance(api_data, dict) and 'included' in api_data:
+        return _cloud_usage(api_data, _infer_plan(html))
     if not isinstance(api_data, dict) or not isinstance(api_data.get("limits"), dict):
         raise ValueError("Invalid API limits payload")
     limits = api_data["limits"]
@@ -800,6 +947,9 @@ def _enrich_with_costs(data: dict) -> None:
 
     for seg in weekly_segs:
         reqs = max(int(seg.get("requests") or 0), 0)
+        if seg.get("kind", "model") != "model":
+            unpriced_models.append(seg["model"])
+            continue
         in_t, out_t, cache_t, token_basis = _token_profile(seg["model"])
         prompt_t = in_t + cache_t
         token_bases.add(token_basis)
@@ -905,6 +1055,9 @@ def _enrich_with_costs(data: dict) -> None:
     session_unpriced = []
     for seg in session_segs:
         reqs = max(int(seg.get("requests") or 0), 0)
+        if seg.get("kind", "model") != "model":
+            session_unpriced.append(seg["model"])
+            continue
         in_t, out_t, cache_t, _ = _token_profile(seg["model"])
         prompt_t = in_t + cache_t
         seg["avg_uncached_input_tokens"] = round(in_t)
@@ -1663,7 +1816,7 @@ def _fetch_error(exc: Exception) -> str:
 
 
 def _fetch_usage(force: bool = False) -> dict:
-    """Cookie first, API fallback; validate before caching or persistence."""
+    """Prefer current API telemetry; use settings bars only after reconciliation."""
     now = time.time()
     cache = _cache_for_profile()
     if not force and cache["data"] and (now - cache["ts"]) < CACHE_TTL_SECONDS:
@@ -1681,22 +1834,34 @@ def _fetch_usage(force: bool = False) -> dict:
 
     errors = {}
     html = ""
+    cookie_data = None
     try:
         html = _fetch_settings_page(_load_cookie())
-        return success(_parse_usage(html))
+        cookie_data = _parse_usage(html)
     except Exception as exc:
         errors["cookie"] = _fetch_error(exc)
-        if not isinstance(exc, FileNotFoundError):
-            logger.warning("Cookie scrape failed (%s), trying API fallback", errors["cookie"])
 
     try:
         api_key = _load_api_key()
-        if api_key:
-            return success(_api_to_usage(_fetch_usage_api(api_key), html=html))
-        errors["api"] = "not configured"
+        if api_key and now < cache.get('api_retry_at', 0):
+            errors['api'] = 'HTTP 429'
+        elif api_key:
+            data = _api_to_usage(_fetch_usage_api(api_key), html=html)
+            if data.get('meter_version') and cookie_data:
+                _attach_bars(data, cookie_data)
+            return success(data)
+        else:
+            errors['api'] = 'not configured'
     except Exception as exc:
-        errors["api"] = _fetch_error(exc)
-        logger.warning("API fallback failed: %s", errors["api"])
+        errors['api'] = _fetch_error(exc)
+        if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+            delay = (exc.headers or {}).get('Retry-After', '')
+            cache['api_retry_at'] = time.time() + (max(1,int(delay)) if delay.isdigit() else 60)
+
+    if cookie_data and not (cache.get('data') or {}).get('meter_version'):
+        if errors.get('api') != 'not configured':
+            cookie_data['api_warning'] = errors.get('api')
+        return success(cookie_data)
 
     failure = {
         "error": "fetch_failed",

@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sqlite3
@@ -247,13 +248,158 @@ def _api_key() -> str | None:
 
 
 def _fetch_usage_api(api_key: str) -> dict:
-    """Fetch usage from the official API (no cookie needed)."""
-    req = urllib.request.Request(
-        API_USAGE_URL,
-        headers={"Authorization": api_key, "User-Agent": "ollama-cloud-watch/1.0"},
-    )
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    """One read-only sample. Never forward the bearer token across redirects."""
+    def get(path):
+        req = urllib.request.Request('https://ollama.com/api/' + path,
+                                     headers={'Accept': 'application/json'})
+        req.add_unredirected_header('Authorization', 'Bearer ' + api_key.strip())
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return json.load(resp)
+
+    balance = get('balance')
+    included = balance.get('included')
+    if not isinstance(included, dict) or not all(k in included for k in ('session', 'weekly')):
+        # Monthly credit plans have no 5h/weekly windows. Do not invent them.
+        raise ValueError('Not a session/weekly plan')
+    return {'included': included, 'hourly': get('usage?range=24h&group_by=model'),
+            'daily': get('usage?range=7d&group_by=model')}
+
+
+def _instant(value):
+    if not isinstance(value, str):
+        raise ValueError('Missing timestamp')
+    dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if dt.tzinfo is None:
+        raise ValueError('Naive timestamp')
+    return dt.astimezone(timezone.utc)
+
+
+def _count(n):
+    if type(n) is not int or n < 0:
+        raise ValueError('Invalid counter')
+    return n
+
+
+def _window(series, start, reset, hourly):
+    """Slice [start, as_of) only at real bucket edges, never prorate requests."""
+    step = timedelta(hours=1) if hourly else timedelta(days=1)
+    if (not isinstance(series, dict) or series.get('scope') != 'self'
+            or series.get('group_by') != 'model'
+            or series.get('range') != ('24h' if hourly else '7d')
+            or series.get('granularity') != ('hour' if hourly else 'day')
+            or not isinstance(series.get('buckets'), list)):
+        raise ValueError('Unknown series')
+    cursor, end = _instant(series.get('from')), _instant(series.get('until'))
+    if not cursor <= start <= end < reset or (start - cursor) % step:
+        raise ValueError('Unaligned boundary or reset during sample')
+    rows = {}
+    count = rolling = 0
+    for bucket in series['buckets']:
+        if not isinstance(bucket, dict) or _instant(bucket.get('from')) != cursor:
+            raise ValueError('Missing, duplicate or reordered bucket')
+        stop = _instant(bucket.get('until'))
+        if stop != min(cursor + step, end) or stop <= cursor:
+            raise ValueError('Inconsistent time series')
+        include = cursor >= start
+        cursor = stop
+        groups = bucket.get('groups')
+        if not isinstance(groups, list):
+            raise ValueError('Missing groups')
+        seen = set()
+        size = 0
+        for g in groups + ([bucket['remainder']] if 'remainder' in bucket else []):
+            if not isinstance(g, dict):
+                raise ValueError('Invalid group')
+            other = g is bucket.get('remainder')
+            name = 'Other (unattributed)' if other else g.get('model')
+            if not isinstance(name, str) or not name.strip() or name in seen:
+                raise ValueError('Invalid or duplicate model')
+            seen.add(name)
+            n = _count(g.get('request_count'))
+            size += n
+            if not include or not n:
+                continue
+            kind = 'remainder' if other else 'web' if name in ('web_search','web_fetch') else 'model'
+            row = rows.setdefault(name, dict(model=name, kind=kind, requests=0,
+                                             reported_tokens=[0, 0, 0], ollama_usage_usd=0.0))
+            row['requests'] += n
+            # Cloud input INCLUDES cache; Hermes canonical input does not.
+            fields = ('input_tokens', 'cached_input_tokens', 'output_tokens')
+            if all(k in g for k in fields):
+                prompt, cached, output = (_count(g[k]) for k in fields)
+                tokens = [_count(prompt - cached), cached, output]
+                if row['reported_tokens'] is not None:
+                    row['reported_tokens'] = [a+b for a,b in zip(row['reported_tokens'], tokens)]
+            else:
+                row['reported_tokens'] = None
+            usd = g.get('usage_usd')
+            if usd is None:
+                row['ollama_usage_usd'] = None
+            elif type(usd) not in (int,float) or not math.isfinite(usd) or usd < 0:
+                raise ValueError('Invalid usage value')
+            elif row['ollama_usage_usd'] is not None:
+                row['ollama_usage_usd'] += usd
+        if size != _count(bucket.get('request_count')):
+            raise ValueError('Grouped requests do not reconcile')
+        rolling += size
+        if include:
+            count += size
+    if cursor != end or not series['buckets'] or rolling != _count(series['totals'].get('request_count')):
+        raise ValueError('Incomplete series')
+    for row in rows.values():
+        row['share_pct'] = round(100 * row['requests'] / count, 2)
+    return sorted(rows.values(), key=lambda r:-r['requests']), end
+
+
+def _attach_bars(data, page):
+    """Never interpret the model request histogram as quota weights."""
+    try:
+        page_rows = page['weekly_models']
+        by_name = {r['model']: r for r in page_rows}
+        if (_instant(page['weekly_reset_iso']) != _instant(data['weekly_reset_iso'])
+                or len(page_rows) != len(by_name) or len(by_name) != len(data['weekly_models'])
+                or abs(page['weekly_used_pct'] - data['weekly_used_pct']) > 0.11):
+            return
+        weights = {}
+        for row in data['weekly_models']:
+            bar = by_name[row['model']]
+            if (row['kind'] == 'remainder' or row['requests'] != bar['requests']
+                    or not 0 <= bar['share_pct'] <= 100):
+                return
+            weights[row['model']] = bar['share_pct']
+        if not 99 <= sum(weights.values()) <= 101:
+            return
+    except (ValueError, KeyError, TypeError):
+        return
+    for row in data['weekly_models']:
+        row['bar_share_pct'] = weights[row['model']]
+    data['has_usage_bars'] = True
+
+
+def _cloud_usage(payload, plan):
+    data = dict(plan=plan, source='api', meter_version=2, share_basis='requests',
+                reset_estimated=False, reset_unavailable=False)
+    for period, series, span in [('session','hourly',timedelta(hours=5)),
+                                  ('weekly','daily',timedelta(days=7))]:
+        block = payload['included'].get(period)
+        remaining = block.get('remaining_percent') if isinstance(block,dict) else None
+        if not isinstance(remaining, (int, float)) or isinstance(remaining, bool) or not 0 <= remaining <= 100:
+            raise ValueError('Invalid remaining quota')
+        iso = block.get('resets_at')
+        reset = _instant(iso)
+        start = reset - span
+        rows, end = _window(payload.get(series), start, reset, period == 'session')
+        data[period+'_models'] = rows
+        data[period+'_start_iso'] = start.isoformat()
+        data[period+'_until_iso'] = end.isoformat()
+        data[period+'_reset_iso'] = iso
+        data[period+'_reset'] = _relative_reset(iso)
+        data[period+'_used_pct'] = round(100 - remaining, 8)
+    if abs(_instant(data['session_until_iso']) - _instant(data['weekly_until_iso'])) > timedelta(minutes=1):
+        raise ValueError('Inconsistent sample times')
+    data['models'] = data['session_models']
+    _enrich_with_costs(data)
+    return data
 
 
 def _configured_plan() -> str:
@@ -272,41 +418,9 @@ def _configured_plan() -> str:
 
 def _api_to_usage(api_data: dict) -> dict:
     """Normalize official API data and apply the shared enrichment."""
-    limits = api_data.get("limits", {})
-    session = limits.get("session", {})
-    weekly = limits.get("weekly", {})
-
-    def _models(block: dict) -> list:
-        models = [
-            {"model": m.get("name", "?"),
-             "requests": m.get("request_count", 0), "share_pct": None}
-            for m in block.get("models", [])
-        ]
-        total = sum(m["requests"] for m in models)
-        if total:
-            for model in models:
-                model["share_pct"] = round(model["requests"] / total * 100.0, 1)
-        return models
-
-    session_usage = float(session.get("usage", 0) or 0)
-    weekly_usage = float(weekly.get("usage", 0) or 0)
-    data = {
-        "plan": _configured_plan(),
-        "session_used_pct": round(session_usage * 100.0, 1),
-        "weekly_used_pct": round(weekly_usage * 100.0, 1),
-        "session_reset": None,
-        "weekly_reset": None,
-        "session_reset_iso": None,
-        "weekly_reset_iso": None,
-        "session_models": _models(session),
-        "weekly_models": _models(weekly),
-        "source": "api",
-        "share_basis": "requests",
-        "reset_estimated": False,
-        "reset_unavailable": True,
-    }
-    _enrich_with_costs(data)
-    return data
+    if isinstance(api_data, dict) and 'included' in api_data:
+        return _cloud_usage(api_data, _configured_plan())
+    raise ValueError("Missing balance")
 
 
 def _fetch_settings(cookie: str) -> str:
@@ -749,6 +863,9 @@ def _enrich_with_costs(data: dict) -> None:
 
     for seg in weekly_segs:
         reqs = max(int(seg.get("requests") or 0), 0)
+        if seg.get("kind", "model") != "model":
+            unpriced_models.append(seg["model"])
+            continue
         in_t, out_t, cache_t, token_basis = _token_profile(seg["model"])
         prompt_t = in_t + cache_t
         token_bases.add(token_basis)
@@ -1000,6 +1117,9 @@ def _enrich_with_costs(data: dict) -> None:
     session_unpriced = []
     for seg in session_segs:
         reqs = max(int(seg.get("requests") or 0), 0)
+        if seg.get("kind", "model") != "model":
+            session_unpriced.append(seg["model"])
+            continue
         in_t, out_t, cache_t, _ = _token_profile(seg["model"])
         prompt_t = in_t + cache_t
         seg["avg_uncached_input_tokens"] = round(in_t)
@@ -1250,25 +1370,23 @@ def _cache_rate_for(model: str, hits: dict) -> float | None:
 
 
 def _fetch_usage(cookie_path: Path) -> dict:
-    # Primary: authenticated settings page (real per-model usage-bar shares).
+    page = None
     try:
-        cookie = _load_cookie(cookie_path)
-        html = _fetch_settings(cookie)
-        data = _parse_usage(html)
-        if data.get("session_used_pct") is None or data.get("weekly_used_pct") is None:
-            raise ValueError("settings page did not contain usage limits")
-        data["ok"] = True
-        data["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        return data
-    except Exception as e:
-        print(f"⚠️  Cookie scrape failed ({e}), trying official API fallback…", file=sys.stderr)
-
-    # Fallback: official API (request counts, but no model quota weights).
-    api_key = _api_key()
-    if not api_key:
-        raise RuntimeError("cookie scrape failed and no Ollama API key is configured")
-    api_data = _fetch_usage_api(api_key)
-    data = _api_to_usage(api_data)
+        page = _parse_usage(_fetch_settings(_load_cookie(cookie_path)))
+        if any(not isinstance(page.get(k), (int,float)) or not 0 <= page[k] <= 100
+               for k in ('session_used_pct','weekly_used_pct')):
+            page = None
+    except Exception:
+        page = None
+    key = _api_key()
+    if key:
+        data = _api_to_usage(_fetch_usage_api(key))
+        if page:
+            _attach_bars(data, page)
+    elif page:
+        data = page
+    else:
+        raise RuntimeError('No valid settings page or Ollama API key')
     data["ok"] = True
     data["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return data
