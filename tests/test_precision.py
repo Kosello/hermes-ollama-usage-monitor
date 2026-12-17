@@ -109,4 +109,87 @@ class Meter(unittest.TestCase):
                 self.assertEqual(d['fetched_at'],first['fetched_at'])
         self.assertEqual(get.call_count,1)
 
+    def set_rates(self):
+        m._resolve_api_prices.return_value=({'demo:1214':(2,8,0.5)},'test rates')
+
+    def backfill(self, n=4):
+        with sqlite3.connect(self.home/'state.db') as db:
+            db.execute('CREATE TABLE session_model_usage(model,billing_provider,api_call_count,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,first_seen,last_seen)')
+            end=NOW.timestamp(); start=end-3600
+            db.executemany('INSERT INTO session_model_usage VALUES(?,?,?,?,?,?,?,?,?)',[
+                ('demo:1214','ollama-cloud',n,100000,500000,0,50000,start,end-1),
+                ('demo:1214','ollama-cloud',100,990000,20,0,10,end-8*86400,end-1),
+                ('demo:1214','openrouter',12,999,20,0,10,start,end-1),
+                ('demo:1017','ollama-cloud',12,999,20,0,10,start,end-1),
+                ('demo:1214','ollama-cloud',1,999,20,0,10,start,end)])
+
+    def test_scoped_tokens_and_cost_not_extrapolated(self):
+        self.set_rates();self.backfill()
+        d=m._api_to_usage(sample()); a=d['weekly_models'][0]
+        self.assertEqual(a['observed_requests'],4)
+        self.assertEqual(a['total_prompt_tokens'],600000)
+        self.assertEqual(a['total_out_tokens'],50000)
+        self.assertAlmostEqual(d['api_known_window_total'],.85)
+        self.assertIsNone(d['api_window_total'])
+        self.assertIsNone(d.get('api_vs_plan_ratio'))
+        self.assertEqual(d['weekly_meter']['missing_requests'],2)
+        self.assertEqual(a['token_basis'],'Hermes aggregates')
+        self.assertAlmostEqual(a['api_effective_per_1m'],.85e6/650000,places=6)
+
+    def test_unmatched_and_unobserved_are_not_zero_or_invented(self):
+        self.set_rates()
+        for conflict in (False,True):
+            if conflict:self.backfill(8)
+            d=m._api_to_usage(sample()); a=d['weekly_models'][0]
+            self.assertIsNone(d['api_known_window_total'])
+            self.assertIsNone(a.get('total_prompt_tokens'))
+            self.assertEqual(d['weekly_meter']['conflicts'],int(conflict))
+
+    def test_hook_idempotent_private_and_provider_scoped(self):
+        import types
+        hooks={}
+        runpy.run_path(str(base['ROOT']/'__init__.py'))['register'](types.SimpleNamespace(register_hook=hooks.__setitem__))
+        hook=hooks['post_api_request']
+        raw=dict(api_request_id='sensitive-id',session_id='private-session',model='demo:1214',
+                 ended_at=NOW.timestamp()-3,assistant_message='SECRET',usage=dict(input_tokens=2,
+                 cache_read_tokens=5,output_tokens=8,reasoning_tokens=4),provider='ollama-cloud')
+        for args in [{},{},{'api_request_id':'local','provider':'ollama'},
+                     {'api_request_id':'bad','usage':{'input_tokens':False}},
+                     {'api_request_id':'end','ended_at':NOW.timestamp()}]:hook(**{**raw,**args})
+        self.set_rates();d=m._api_to_usage(sample());a=d['session_models'][0]
+        self.assertEqual((a['observed_requests'],a['total_prompt_tokens'],a['total_out_tokens']),(1,7,8))
+        self.assertAlmostEqual(d['api_session_known_total'],.0000705,places=9)
+        for path in self.home.iterdir():
+            for private in (b'sensitive-id',b'private-session',b'SECRET'):
+                self.assertNotIn(private,path.read_bytes())
+        self.backfill();d=m._api_to_usage(sample())
+        self.assertEqual(d['session_models'][0]['observed_requests'],4)  # never add both sources
+
+    def test_complete_match_and_lifetime_are_snapshots(self):
+        self.set_rates();self.backfill(6);self.api_only(sample())
+        d=m._fetch_usage();self.assertEqual(d['api_window_total'],.85)
+        self.assertAlmostEqual(d['api_vs_plan_ratio'],.85/(20/m.WEEKS_PER_MONTH),places=6)
+        self.assertIsNone(d['weekly_models'][0]['plan_effective_per_1m'])
+        m._resolve_api_prices.return_value=({'demo:1214':(9000,9000,9000)},'new')
+        lifetime=m._lifetime_break_even();self.assertEqual(lifetime['api_lifetime_total'],.85)
+        self.assertIsNone(lifetime['models'][0]['api_break_even_cache_pct'])
+
+    def test_complete_source_beats_local_and_never_uses_web_tokens(self):
+        self.set_rates();self.backfill(6);x=sample()
+        for r in x['daily']['buckets']:
+            r['groups'][0].update(input_tokens=100,cached_input_tokens=80,output_tokens=10)
+        d=m._api_to_usage(x);a=d['weekly_models'][0]
+        self.assertEqual((a['total_prompt_tokens'],a['total_cache_read_tokens']),(400,320))
+        self.assertAlmostEqual(d['api_window_total'],.00064,places=10)
+        self.assertEqual(a['token_basis'],'Ollama API')
+
+    def test_invalid_tariffs_and_missing_cache_rate(self):
+        self.backfill(6)
+        for bad in (float('nan'),-1,float('inf')):
+            m._resolve_api_prices.return_value=({'demo:1214':(2,8,bad)},'bad rates')
+            d=m._api_to_usage(sample());self.assertIsNone(d['api_known_window_total'])
+            json.dumps(d,allow_nan=False)
+        m._resolve_api_prices.return_value=({'demo:1214':(2,8,None)},'no discount')
+        self.assertAlmostEqual(m._api_to_usage(sample())['api_window_total'],1.6)
+
 if __name__ == '__main__': unittest.main()

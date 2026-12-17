@@ -320,6 +320,154 @@ def _window(series, start, reset, hourly):
     return sorted(rows.values(), key=lambda r:-r['requests']), end
 
 
+def _observations(start, end):
+    """Use exactly one source per model. Never sum overlapping hook/DB samples."""
+    state = _profile_path(STATE_DB)
+    queries = [
+        ('Hermes events', state.with_name('ollama-usage-events.sqlite3'),
+         """SELECT model, COUNT(*), SUM(uncached), SUM(cached), SUM(output)
+            FROM events WHERE ts >= ? AND ts < ? GROUP BY model"""),
+        ('Hermes aggregates', state,
+         """SELECT model, SUM(api_call_count), SUM(input_tokens + cache_write_tokens),
+                   SUM(cache_read_tokens), SUM(output_tokens)
+            FROM session_model_usage WHERE billing_provider='ollama-cloud'
+              AND first_seen >= ? AND last_seen < ? AND last_seen >= first_seen
+              AND api_call_count > 0 AND input_tokens >= 0 AND cache_read_tokens >= 0
+              AND output_tokens >= 0 AND cache_write_tokens >= 0
+              AND input_tokens + cache_read_tokens + output_tokens > 0 GROUP BY model""")]
+    result = {}
+    for basis, path, sql in queries:
+        try:
+            if not path.is_file():
+                continue
+            db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=.25)
+            try:
+                for name, calls, uncached, cached, output in db.execute(sql, (start, end)):
+                    if any(type(n) is not int or n < 0 for n in (calls, uncached, cached, output)):
+                        continue
+                    if calls > result.get(name, (0,))[0]:
+                        result[name] = (calls, [uncached, cached, output], basis)
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error):
+            continue  # older schema / locked DB: keep the gap visible
+    return result
+
+
+def _reference_price(name, prices, manual, source):
+    # Never strip variants from measured counters. Only rates may be shared.
+    base = name.split(':', 1)[0]
+    if name in manual or base in manual:
+        price, label = manual.get(name, manual.get(base)), 'manual'
+    elif base in _DEEPSEEK_OFFICIAL_PEAK:
+        if base == 'deepseek-v4-flash' and ':' not in name:
+            base = 'deepseek-flash'
+        price, label = _deepseek_official_price(base), 'DeepSeek spot'
+    else:
+        price, label = _lookup_price(prices, name), source
+        if not price:
+            price, label = _lookup_price(_BUILTIN_PRICES, name), 'builtin'
+    if not price or len(price) != 3:
+        return None
+    a, b, c = price
+    if any(type(v) not in (int,float) or not math.isfinite(v) or v < 0
+           for v in (a, b, a if c is None else c)):
+        return None
+    return a, b, c, label
+
+
+def _price_observed(row, period, tokens, n, reference):
+    uncached, cached, output = tokens
+    prompt = uncached + cached
+    row.update(total_in_tokens=prompt, total_prompt_tokens=prompt, total_out_tokens=output,
+               total_uncached_input_tokens=uncached, total_cache_read_tokens=cached,
+               avg_in_tokens=round(prompt/n), avg_cache_tokens=round(cached/n),
+               avg_out_tokens=round(output/n), avg_uncached_input_tokens=round(uncached/n),
+               cache_hit_pct=round(100*cached/prompt, 2) if prompt else None)
+    if not reference or not prompt+output:
+        return None
+    p_in, p_out, p_hit, label = reference
+    hit = p_in if p_hit is None else p_hit
+    # Price the sums, not rounded per-request averages. Round only in the UI.
+    cost = math.fsum((uncached*p_in, cached*hit, output*p_out))/1e6
+    row.update(api_input_per_1m=p_in, api_output_per_1m=p_out, api_cache_per_1m=hit,
+               api_cache_price_published=p_hit is not None, api_cost_per_req=cost/n,
+               api_effective_per_1m=cost*1e6/(prompt+output), rate_source=label,
+               api_input_cost=uncached*p_in/1e6, api_cache_cost=cached*hit/1e6,
+               api_output_cost=output*p_out/1e6)
+    row['api_'+period+'_cost'] = cost
+    return cost
+
+
+def _meter_costs(data):
+    prices, source = _resolve_api_prices()
+    overrides = _load_manual_price_overrides()['prices']
+    monthly = PLAN_MONTHLY_USD.get((data.get('plan') or 'Pro').lower(), 20.0)
+    fee = monthly / WEEKS_PER_MONTH
+    data.update(subscription_monthly_cost=monthly, subscription_weekly_equivalent=fee,
+                quota_weighted_plan_value=fee * data['weekly_used_pct']/100,
+                price_source=source, token_source='observations only',
+                api_assumption='Current reference rates on observed tokens; not an invoice')
+    for period in ('session','weekly'):
+        rows = data[period+'_models']
+        local = _observations(_instant(data[period+'_start_iso']).timestamp(),
+                              _instant(data[period+'_until_iso']).timestamp())
+        total = sum(r['requests'] for r in rows)
+        web = sum(r['requests'] for r in rows if r['kind']=='web')
+        other = sum(r['requests'] for r in rows if r['kind']=='remainder')
+        observed = priced = conflicts = token_total = 0
+        costs, gaps = [], []
+        for r in rows:
+            name = r['model']
+            r.update(observed_requests=0, plan_effective_per_1m=None, plan_pct_of_api=None,
+                     api_break_even_cache_pct=None, token_basis='not observed')
+            if r['kind'] != 'model':
+                continue
+            if r['reported_tokens'] is not None:
+                n, tokens, basis = r['requests'], r['reported_tokens'], 'Ollama API'
+            else:
+                n, tokens, basis = local.get(name, (0, None, 'not observed'))
+            if n > r['requests']:
+                conflicts += 1
+                r['token_basis'] = 'count mismatch'
+                gaps.append(name)
+                continue
+            if not n or not tokens or not sum(tokens):
+                gaps.append(name)
+                continue
+            r.update(observed_requests=n, token_basis=basis)
+            token_total += sum(tokens)
+            observed += n
+            reference = _reference_price(name, prices, overrides, source)
+            cost = _price_observed(r, period, tokens, n, reference)
+            if cost is not None:
+                priced += n
+                costs.append(cost)
+            if cost is None or n != r['requests']:
+                gaps.append(name)
+        known = math.fsum(costs) if costs else None
+        complete = known if priced == total else None
+        for row in rows:
+            value = row.get('api_'+period+'_cost')
+            if value is not None and known:
+                row['priced_cost_share_pct'] = 100 * value / known
+        model_calls = total - web - other
+        data[period+'_meter'] = dict(requests=total, model_requests=model_calls, web_requests=web,
+            other_requests=other, observed_requests=observed, priced_requests=priced,
+            observed_tokens=token_total if observed else None, missing_requests=model_calls-observed,
+            conflicts=conflicts, known_usd=known, complete=complete is not None)
+        coverage = 100*priced/total if total else None
+        if period == 'session':
+            data.update(api_session_known_total=known, api_session_total=complete,
+                        api_session_coverage_pct=coverage, api_session_unpriced=gaps)
+        else:
+            data.update(total_weekly_requests=total, api_known_window_total=known,
+                        api_window_total=complete, api_weekly_total=complete,
+                        api_price_coverage_pct=coverage, api_unpriced_models=gaps,
+                        effective_subscription_cost_per_req=fee/total if total else None,
+                        api_vs_plan_ratio=complete/fee if fee and complete is not None else None)
+
+
 def _attach_bars(data, page):
     """Never interpret the model request histogram as quota weights."""
     try:
@@ -343,6 +491,19 @@ def _attach_bars(data, page):
     for row in data['weekly_models']:
         row['bar_share_pct'] = weights[row['model']]
     data['has_usage_bars'] = True
+    amount = data['quota_weighted_plan_value']
+    for row in data['weekly_models']:
+        if row.get('observed_requests') != row['requests'] or row.get('bar_share_pct') is None:
+            continue
+        weight = row['bar_share_pct']/sum(r['bar_share_pct'] for r in data['weekly_models'])
+        prompt, output = row['total_prompt_tokens'], row['total_out_tokens']
+        allocation = amount*weight
+        row['plan_effective_per_1m'] = allocation*1e6/(prompt+output)
+        if row.get('api_weekly_cost'):
+            row['plan_pct_of_api'] = 100*allocation/row['api_weekly_cost']
+            p, c, o = (row[k] for k in ('api_input_per_1m','api_cache_per_1m','api_output_per_1m'))
+            if prompt and p > c:
+                row['api_break_even_cache_pct'] = max(0,100*(prompt*p + output*o - allocation*1e6)/(prompt*(p-c)))
 
 
 def _cloud_usage(payload, plan):
@@ -367,7 +528,7 @@ def _cloud_usage(payload, plan):
     if abs(_instant(data['session_until_iso']) - _instant(data['weekly_until_iso'])) > timedelta(minutes=1):
         raise ValueError('Inconsistent sample times')
     data['models'] = data['session_models']
-    _enrich_with_costs(data)
+    _meter_costs(data)
     return data
 
 
@@ -1414,7 +1575,7 @@ def _record_history(data: dict) -> None:
     """Append one snapshot per ISO week to the JSONL history file."""
     if not data.get("ok") or data.get("weekly_used_pct") is None:
         return
-    week = _week_key(data.get("weekly_reset_iso"))
+    week = (data.get('weekly_start_iso') or '')[:10] or _week_key(data.get("weekly_reset_iso"))
     if not week:
         return
     try:
@@ -1450,7 +1611,11 @@ def _record_history(data: dict) -> None:
                 for m in (data.get("weekly_models") or [])
             ],
         }
-        kept.append(json.dumps(record))
+        record['share_basis'] = data.get('share_basis')
+        if data.get('weekly_meter'):
+            record.update(weekly_meter=data['weekly_meter'], models=data['weekly_models'],
+                          weekly_start_iso=data['weekly_start_iso'], weekly_until_iso=data['weekly_until_iso'])
+        kept.append(json.dumps(record, allow_nan=False))
         _profile_path(HISTORY_FILE).write_text("\n".join(kept) + "\n")
         # NOTE: no trimming here — the full log is the lifetime source.
         # Display slicing to HISTORY_MAX_WEEKS happens in _history().
@@ -1875,6 +2040,35 @@ def _fetch_usage(force: bool = False) -> dict:
     return {"ok": False, **failure}
 
 
+def _saved_costs(weeks):
+    """Metered snapshots use their own prices. Don't reprice them using today's averages."""
+    totals = {}
+    complete = True
+    priced = requests = 0
+    for w in weeks:
+        meter = w.get('weekly_meter') or {}
+        complete = complete and bool(meter.get('complete'))
+        for row in w.get('models') or []:
+            requests += row.get('requests') or 0
+            if not meter or row.get('api_weekly_cost') is None:
+                continue
+            name = row['model']
+            target = totals.setdefault(name, dict(model=name, requests=0, api_lifetime_cost=0.,
+                total_estimated_tokens=0, api_break_even_cache_pct=None, api_real_cache_pct=None))
+            target['requests'] += row['observed_requests']
+            target['api_lifetime_cost'] += row['api_weekly_cost']
+            target['total_estimated_tokens'] += row['total_prompt_tokens'] + row['total_out_tokens']
+            priced += row['observed_requests']
+    for r in totals.values():
+        r['api_effective_per_1m'] = 1e6*r['api_lifetime_cost']/r['total_estimated_tokens']
+    known = math.fsum(r['api_lifetime_cost'] for r in totals.values()) if totals else None
+    return dict(ok=True, weeks_count=len(weeks), total_requests=requests, priced_requests=priced,
+                subscription_total_equivalent=sum(w.get('subscription_weekly_equivalent') or 0 for w in weeks),
+                api_lifetime_known_total=known, api_lifetime_total=known if complete else None,
+                api_lifetime_total_cached=None, models=list(totals.values()),
+                price_source='saved weekly snapshots', token_source='recorded only; legacy estimates excluded')
+
+
 def _lifetime_break_even() -> dict:
     """Aggregate cache break-even + plan/API economics across all saved weeks.
 
@@ -1895,6 +2089,8 @@ def _lifetime_break_even() -> dict:
     if not weeks:
         return {"ok": True, "weeks_count": 0, "models": []}
 
+    if any(w.get('weekly_meter') for w in weeks):
+        return _saved_costs(weeks)
     model_agg: dict[str, dict] = {}
     total_plan_equivalent = 0.0
     for rec in weeks:
